@@ -1,5 +1,7 @@
 # Intune naming authority
 
+> Part of **[Autopilot V2: from box to desk](https://github.com/AdytaNL/autopilot-v2)**, a chain of five small parts that takes a new Windows laptop from the box to the desk.
+
 **A central service that gives each Windows device a unique, readable computer name during Windows
 Autopilot device preparation, such as `NB-ABCD-2610A`, without Intune credentials on the device.**
 A small client script sends the device's serial number, Entra device ID, MAC addresses and type
