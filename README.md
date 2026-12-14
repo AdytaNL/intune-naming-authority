@@ -35,9 +35,10 @@ issued after it has been reserved there.
 - **More than a serial number.** The register looks a device up by serial number, then Entra device
   ID, then the MAC addresses of its physical adapters, and the first registration found wins.
   Placeholder serial numbers (`To be filled by O.E.M.`, `Default string` and the like) and an Entra
-  device ID that is not a GUID are ignored. In Intune the function looks for the device by Entra
-  device ID, then serial number, then (only without a usable serial number) Wi-Fi or Ethernet MAC;
-  duplicate enrolments come back as a warning. Every step is listed under [The function](#the-function).
+  device ID that is not a GUID are ignored. In Intune, the pair check (on by default) requires one
+  device with both this serial number and this Entra device ID; with the check off, the function
+  matches on Entra device ID, then serial number, then (only without a usable serial number) Wi-Fi
+  or Ethernet MAC. Duplicate enrolments come back as a warning. Every step is listed under [The function](#the-function).
 - **Intune decides who qualifies, the register remembers.** With the pair check (on by default),
   Intune confirms that serial number and Entra device ID belong to one device before a new device
   gets a name or a wiped device gets its old one back. If Intune already knows the device under a
