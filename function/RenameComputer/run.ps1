@@ -51,6 +51,11 @@ $BadSerials = @(
     'notapplicable', 'not applicable', 'not specified', 'none', 'n/a', 'na', '0', 'unknown',
     'invalid', 'oem'
 )
+# SMBIOS UUIDs that boards without a real UUID report; these do not tell devices apart.
+$BadHardwareIds = @(
+    '00000000-0000-0000-0000-000000000000', 'ffffffff-ffff-ffff-ffff-ffffffffffff',
+    '03000200-0400-0500-0006-000700080009'
+)
 
 # =========================
 # Logging and responses
@@ -162,15 +167,22 @@ function Get-EnrollmentUtc {
 # =========================
 # Intune matching
 # =========================
+# Intune stores serial numbers without spaces ('Default string' becomes 'Defaultstring'),
+# so serial numbers are compared without whitespace.
+function Get-SerialKey {
+    param([string]$Serial)
+    return (([string]$Serial) -replace '\s', '').ToLowerInvariant()
+}
+
 function Test-UsableSerial {
     param([string]$Serial)
-    $s = ([string]$Serial).Trim()
-    return $s.Length -ge 4 -and $s.ToLowerInvariant() -notin $BadSerials
+    $s = Get-SerialKey $Serial
+    return $s.Length -ge 4 -and $s -notin ($BadSerials -replace '\s', '')
 }
 
 function Get-SerialMatches {
     param($Devices, [string]$Serial)
-    @($Devices | Where-Object { $_.serialNumber -and $_.serialNumber.Trim() -ieq $Serial })
+    @($Devices | Where-Object { $_.serialNumber -and (Get-SerialKey $_.serialNumber) -eq (Get-SerialKey $Serial) })
 }
 
 # Order: Entra device ID, serial number, MAC. MAC only when there is no usable serial number:
@@ -290,6 +302,13 @@ if (-not (Test-UsableSerial $serial)) {
 $macs = @($data.macAddresses | ForEach-Object { ([string]$_ -replace '[^A-Fa-f0-9]', '').ToUpperInvariant() } |
           Where-Object { $_ -match '^[0-9A-F]{12}$' } | Sort-Object -Unique)
 
+# SMBIOS UUID: used only when there is no usable serial number, because it survives a reset too.
+$hwid = ([string]$data.hardwareId).Trim().ToLowerInvariant()
+if ($hwid -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -or $hwid -in $BadHardwareIds) {
+    if ($hwid) { Write-LogLine 'WARNING' "HardwareId '$hwid' is not a GUID or is a placeholder, ignored" $correlationId }
+    $hwid = $null
+}
+
 $entra = ([string]$data.entraDeviceId).Trim().ToLowerInvariant()
 if ($entra -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
     if ($entra) { Write-LogLine 'WARNING' "EntraDeviceId '$entra' is not a GUID, ignored" $correlationId }
@@ -301,10 +320,11 @@ if ($RequireIntunePair -and -not $entra) {
     return
 }
 
-# Key: serial number, else Entra device ID, else the sorted MAC addresses. The serial number
-# comes first because it survives a reset; the Entra device ID usually does not.
+# Key: serial number, else hardware ID, else Entra device ID, else the sorted MAC addresses. Serial
+# number and hardware ID come first because they survive a reset; the Entra device ID usually does not.
 $deviceKeys = @()
 if ($serial)           { $deviceKeys += "SERIAL|$serial" }
+elseif ($hwid)         { $deviceKeys += "HWID|$hwid" }
 if ($entra)            { $deviceKeys += "ENTRA|$entra" }
 if ($macs.Count -gt 0) { $deviceKeys += "MAC|$($macs -join '_')" }
 if ($deviceKeys.Count -eq 0) {
@@ -334,6 +354,14 @@ try {
         (([string]$claim.SerialNumber -ieq [string]$serial) -and ([string]$claim.EntraDeviceId -ieq [string]$entra)))
     if ($claimVerified) {
         Write-LogLine 'INFO' "Existing claim '$($claim.ClaimedName)' for $claimKey" $correlationId
+        # A claim written before the hardware ID was sent: also write it under the hardware ID, so a reset finds it.
+        if ($deviceKeys[0] -like 'HWID|*' -and $claimKey -ne $deviceKeys[0]) {
+            $copy = @{}; foreach ($p in $claim.PSObject.Properties) { if ($p.Name -notlike 'odata.*' -and $p.Name -ne 'Timestamp') { $copy[$p.Name] = $p.Value } }
+            $copy.RowKey = $deviceKeys[0]; $copy.HardwareId = $hwid
+            if (Add-TableEntity -Table $ClaimsTable -Entity $copy -CorrelationId $correlationId) {
+                Write-LogLine 'INFO' "Claim '$($claim.ClaimedName)' also written under $($deviceKeys[0])" $correlationId
+            }
+        }
         Send-Response -StatusCode 200 -Body @{
             status = 'Success'; action = 'ReuseExistingName'; computerName = [string]$claim.ClaimedName
             deviceKey = $claimKey; usedExistingClaim = $true; correlationId = $correlationId
@@ -362,7 +390,7 @@ try {
     if ($RequireIntunePair) {
         $pair = @($allDevices | Where-Object {
             $_.azureADDeviceId -and $_.azureADDeviceId.ToLowerInvariant() -eq $entra -and
-            ($(if ($serial) { $_.serialNumber -and $_.serialNumber.Trim() -ieq $serial } else { -not (Test-UsableSerial $_.serialNumber) }))
+            ($(if ($serial) { $_.serialNumber -and (Get-SerialKey $_.serialNumber) -eq (Get-SerialKey $serial) } else { -not (Test-UsableSerial $_.serialNumber) }))
         })
         if ($pair.Count -eq 0) {
             Send-Error -StatusCode 503 -Code 'DeviceNotInIntune' -Message 'No Intune device with this serial number and Entra device ID (yet)' `
@@ -371,6 +399,18 @@ try {
         }
         $matchedDevice = if ($pair.Count -eq 1) { $pair[0] } else { 'MULTIPLE' }
 
+        # A hardware ID is not in Intune. If the device that wrote the claim is still enrolled, another
+        # device reports the same hardware ID: the claim is not this device's, look under the other keys.
+        if ($claimKey -like 'HWID|*' -and $claim.EntraDeviceId -and
+            @($allDevices | Where-Object { $_.azureADDeviceId -and $_.azureADDeviceId.ToLowerInvariant() -eq ([string]$claim.EntraDeviceId).ToLowerInvariant() }).Count -gt 0) {
+            Write-LogLine 'WARNING' "Hardware ID of $claimKey belongs to Entra device $($claim.EntraDeviceId), which is still in Intune; not reusing '$($claim.ClaimedName)'" $correlationId
+            $deviceKeys = @($deviceKeys | Where-Object { $_ -ne $claimKey }); $deviceKey = $deviceKeys[0]
+            $claim = $null
+            foreach ($k in $deviceKeys) {
+                $claim = Get-TableEntity -Table $ClaimsTable -PartitionKey $pk -RowKey $k -CorrelationId $correlationId
+                if ($claim) { $claimKey = $k; break }
+            }
+        }
         if ($claim) {
             Write-LogLine 'INFO' "Intune confirms the pair; existing claim '$($claim.ClaimedName)' for $claimKey" $correlationId
             Send-Response -StatusCode 200 -Body @{
@@ -467,7 +507,7 @@ try {
     # =========================
     $claimEntity = @{
         PartitionKey = $pk; RowKey = $deviceKey; ClaimedName = $nameAssigned
-        SerialNumber = [string]$serial; DevicePrefix = $prefix; NamingMode = $namingMode
+        SerialNumber = [string]$serial; HardwareId = [string]$hwid; DevicePrefix = $prefix; NamingMode = $namingMode
         EntraDeviceId = [string]$entra; IntuneDeviceId = [string]$intuneDeviceId
         CreatedUtc = [DateTime]::UtcNow.ToString('o'); 'CreatedUtc@odata.type' = 'Edm.DateTime'
     }

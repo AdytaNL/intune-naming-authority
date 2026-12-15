@@ -184,13 +184,17 @@ does not restart the device.
    `devicePrefix` must be in `NAME_DEVICE_PREFIXES`. A serial number with characters that Table
    Storage forbids in keys (`/ \ # ?` and control characters) or longer than 128 characters gives a
    400. A serial number shorter than 4 characters or a known placeholder (`Default string`,
-   `To be filled by O.E.M.`, `None`, `N/A`, `0` and a few more) is ignored. An Entra device ID that
+   `To be filled by O.E.M.`, `None`, `N/A`, `0` and a few more) is ignored. Serial numbers are
+   compared without spaces, because Intune lists them without spaces (`Default string` becomes
+   `Defaultstring`). An Entra device ID that
    is not a GUID is ignored; with the pair check on, the request then gets a 400.
-3. **Device key.** `SERIAL|<serial>` if there is a usable serial number, else
-   `ENTRA|<device-id>`, else `MAC|<mac1>_<mac2>...` (sorted, physical adapters only). The serial
-   number comes first because it survives a reset; the Entra device ID usually does not.
+3. **Device key.** `SERIAL|<serial>` if there is a usable serial number, else `HWID|<uuid>` (the
+   SMBIOS UUID the client sends as `hardwareId`), else `ENTRA|<device-id>`, else
+   `MAC|<mac1>_<mac2>...` (sorted, physical adapters only). Serial number and hardware ID come first
+   because they survive a reset; the Entra device ID usually does not. A hardware ID that is not a
+   GUID, or a known placeholder (all zeros, all F's, `03000200-0400-0500-0006-000700080009`), is ignored.
 4. **Existing claim.** The function looks in `DeviceNameClaims` under every key of the device, in
-   the order serial number, Entra device ID, MAC; the first claim found wins, so a claim written under
+   the order serial number or hardware ID, Entra device ID, MAC; the first claim found wins, so a claim written under
    another key is found too. Its name is returned (`ReuseExistingName`). With the pair check on, this
    happens at once only when serial number and Entra device ID equal the ones stored with the claim;
    otherwise (for example after a reset, with a new Entra device ID) only after the pair check in
@@ -346,8 +350,19 @@ the register, but not if that name came from outside the register.
 A device that is reset and joins Entra ID again usually gets a new Entra device ID and a new Intune
 record, but keeps its serial number. The function finds its claim under `SERIAL|<serial>`, checks in
 Intune that the new Entra device ID and the serial number belong to one device, and returns the same
-name. Devices without a usable serial number are keyed on the Entra device ID (or MAC) and get a new
-name after a reset.
+name.
+
+A device without a usable serial number is keyed on its hardware ID (SMBIOS UUID), which also
+survives a reset. Intune does not store the hardware ID, so the pair check confirms only the new
+Entra device ID. To keep two devices that report the same hardware ID apart, the function hands out
+the name of a `HWID|` claim only when the Entra device ID stored with that claim is no longer in
+Intune. If it is still there, the device is treated as a different device and keyed on its Entra
+device ID. A reset device whose old Intune record has not been removed yet therefore gets a new
+name; delete the old record and run the script again. A claim written under the Entra device ID
+before the client sent a hardware ID is copied under the hardware ID on the next request.
+
+A device without a usable serial number and without a usable hardware ID is keyed on the Entra
+device ID (or MAC) and gets a new name after a reset.
 
 ## Repository layout
 
@@ -412,7 +427,7 @@ Every step in detail: [docs/SETUP.md](docs/SETUP.md). Tests: `pwsh -File tests/R
 ## HTTP contract
 
 Request body (JSON): `organization`, `namingMode` (`Standard`), `devicePrefix`, `entraDeviceId`,
-`serialNumber`, `macAddresses` (array), `currentComputerName`, `correlationId`.
+`serialNumber`, `hardwareId`, `macAddresses` (array), `currentComputerName`, `correlationId`.
 
 | Situation | HTTP | `action` / `code` |
 |---|---|---|

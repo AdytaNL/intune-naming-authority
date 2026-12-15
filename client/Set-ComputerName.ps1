@@ -172,6 +172,18 @@ function Get-LocalSerialNumber {
     }
 }
 
+function Get-LocalHardwareId {
+    # SMBIOS UUID: stays the same after a reset. The function uses it when the serial number is a placeholder.
+    try {
+        $uuid = [string](Get-CimInstance -ClassName Win32_ComputerSystemProduct -ErrorAction Stop).UUID
+        if ([string]::IsNullOrWhiteSpace($uuid)) { return $null }
+        return $uuid.Trim()
+    } catch {
+        Log-Warning "Unable to read hardware id error $($_.Exception.Message)"
+        return $null
+    }
+}
+
 function Get-LocalMacAddresses {
     $result = [System.Collections.Generic.List[string]]::new()
 
@@ -256,6 +268,7 @@ function Invoke-NamingAuthority {
         [Parameter(Mandatory)][string]$CurrentComputerName,
         [Parameter(Mandatory)][string]$DevicePrefix,
         [string]$SerialNumber,
+        [string]$HardwareId,
         [string[]]$MacAddresses,
         [string]$EntraDeviceId,
         [Parameter(Mandatory)][string]$CorrelationId,
@@ -267,6 +280,7 @@ function Invoke-NamingAuthority {
         namingMode          = $NamingMode
         currentComputerName = $CurrentComputerName
         serialNumber        = $SerialNumber
+        hardwareId          = $HardwareId
         macAddresses        = @($MacAddresses)
         devicePrefix        = $DevicePrefix
         entraDeviceId       = $EntraDeviceId
@@ -405,6 +419,7 @@ foreach ($setting in @($Organization, $NamingAuthorityUrl, $FunctionKey, $Deskto
 }
 
 $serialNumber = Get-LocalSerialNumber
+$hardwareId = Get-LocalHardwareId
 $macAddresses = @(Get-LocalMacAddresses)
 $devicePrefix = Get-DevicePrefix
 $entraDeviceId = Get-EntraDeviceId
@@ -412,7 +427,7 @@ $correlationId = New-CorrelationId
 $currentComputerName = $env:COMPUTERNAME
 
 Log-Info "Starting thin client current name $currentComputerName naming mode $NamingMode"
-Log-Info "Collected local device data serial $serialNumber entra device id $entraDeviceId MAC count $($macAddresses.Count) device prefix $devicePrefix"
+Log-Info "Collected local device data serial $serialNumber hardware id $hardwareId entra device id $entraDeviceId MAC count $($macAddresses.Count) device prefix $devicePrefix"
 
 $response = Invoke-NamingAuthority `
     -Url $NamingAuthorityUrl `
@@ -421,6 +436,7 @@ $response = Invoke-NamingAuthority `
     -CurrentComputerName $currentComputerName `
     -DevicePrefix $devicePrefix `
     -SerialNumber $serialNumber `
+    -HardwareId $hardwareId `
     -MacAddresses $macAddresses `
     -EntraDeviceId $entraDeviceId `
     -CorrelationId $correlationId `

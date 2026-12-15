@@ -27,9 +27,10 @@ $ym  = [DateTime]::UtcNow.ToString('yyMM', [Globalization.CultureInfo]::Invarian
 $E1  = '11111111-1111-1111-1111-111111111111'
 $E2  = '22222222-2222-2222-2222-222222222222'
 $E3  = '33333333-3333-3333-3333-333333333333'
-function Req($Serial, $Entra, $Org = 'ABCD', $Prefix = 'NB', $Macs = $null) {
+function Req($Serial, $Entra, $Org = 'ABCD', $Prefix = 'NB', $Macs = $null, $Hwid = $null) {
     $b = @{ organization = $Org; devicePrefix = $Prefix; serialNumber = $Serial; entraDeviceId = $Entra }
     if ($Macs) { $b.macAddresses = $Macs }
+    if ($Hwid) { $b.hardwareId = $Hwid }
     $b
 }
 
@@ -343,6 +344,74 @@ Test-Case 'N5' 'Pair check: on with matching pair, on without serial for a devic
     $env:INTUNE_PAIR_CHECK = 'false'
     $c = Invoke-Fn (Req 'SN-OK2' $null)
     Assert-Equal "$($a.http) $($b.http) $($c.http)" '200 200 200' 'http'
+}
+
+Test-Case 'N5b' 'Pair check: Intune stores serial numbers without spaces (Default string -> Defaultstring)' {
+    $global:GraphDevices = @(
+        (New-Dev 'Defaultstring' 'DESKTOP-DS' -Entra $E1),
+        (New-Dev 'SN12345' 'DESKTOP-SP' -Entra $E2))
+    $a = Invoke-Fn (Req 'Default string' $E1)
+    $b = Invoke-Fn (Req 'SN 12345' $E2)
+    Assert-Equal "$($a.http) $($b.http)" '200 200' 'http'
+}
+
+Test-Case 'N5c' 'Two devices both reporting Default string get their own name' {
+    $global:GraphDevices = @(
+        (New-Dev 'Defaultstring' 'DESKTOP-ONE' -Entra $E1),
+        (New-Dev 'Defaultstring' 'DESKTOP-TWO' -Entra $E2))
+    $a = Invoke-Fn (Req 'Default string' $E1 -Macs @('AABBCCDDEE01'))
+    $b = Invoke-Fn (Req 'Default string' $E2 -Macs @('AABBCCDDEE02'))
+    $a2 = Invoke-Fn (Req 'Default string' $E1 -Macs @('AABBCCDDEE01'))
+    Assert-Equal "$($a.http) $($b.http)" '200 200' 'http'
+    Assert-Equal ($a.name -ne $b.name) $true "different names ($($a.name), $($b.name))"
+    Assert-Equal $a2.name $a.name 'first device asks again: same name'
+}
+
+$U1 = '4C4C4544-0042-3510-8051-B7C04F473332'
+Test-Case 'N5d' 'Default string with a hardware ID: same name after a wipe (new Entra ID)' {
+    $global:GraphDevices = @(New-Dev 'Defaultstring' 'DESKTOP-ONE' '2026-12-15T09:00:00Z' -Entra $E1)
+    $a = Invoke-Fn (Req 'Default string' $E1 -Hwid $U1)
+    # After the wipe the old record is gone; the device enrolls again with a new Entra ID.
+    $global:GraphDevices = @(New-Dev 'Defaultstring' 'DESKTOP-AFTERWIPE' '2026-12-20T09:00:00Z' -Entra $E2)
+    $b = Invoke-Fn (Req 'Default string' $E2 -Hwid $U1)
+    Assert-Equal $a.key "HWID|$($U1.ToLowerInvariant())" 'key'
+    Assert-Equal $b.name $a.name 'name after wipe'
+    Assert-Equal $b.action 'ReuseExistingName' 'action'
+}
+
+Test-Case 'N5e' 'Two enrolled devices with the same hardware ID get their own name' {
+    $global:GraphDevices = @(
+        (New-Dev 'Defaultstring' 'DESKTOP-ONE' -Entra $E1),
+        (New-Dev 'Defaultstring' 'DESKTOP-TWO' -Entra $E2))
+    $a  = Invoke-Fn (Req 'Default string' $E1 -Hwid $U1)
+    $b  = Invoke-Fn (Req 'Default string' $E2 -Hwid $U1)
+    $b2 = Invoke-Fn (Req 'Default string' $E2 -Hwid $U1)
+    $a2 = Invoke-Fn (Req 'Default string' $E1 -Hwid $U1)
+    Assert-Equal ($a.name -ne $b.name) $true "different names ($($a.name), $($b.name))"
+    Assert-Equal $b.key "ENTRA|$E2" 'second device key'
+    Assert-Equal $b2.name $b.name 'second device asks again'
+    Assert-Equal $a2.name $a.name 'first device asks again'
+}
+
+Test-Case 'N5f' 'Claim written before the hardware ID was sent is copied under the hardware ID and survives a wipe' {
+    [void][TableEmulator]::Store.TryAdd("DeviceNameClaims`u{1}ORG|ABCD`u{1}ENTRA|$E1",
+        (@{ PartitionKey = 'ORG|ABCD'; RowKey = "ENTRA|$E1"; ClaimedName = 'NB-ABCD-2612A'; SerialNumber = ''; EntraDeviceId = $E1 } | ConvertTo-Json -Compress))
+    $global:GraphDevices = @(New-Dev 'Defaultstring' 'NB-ABCD-2612A' -Entra $E1)
+    $a = Invoke-Fn (Req 'Default string' $E1 -Hwid $U1)
+    $global:GraphDevices = @(New-Dev 'Defaultstring' 'DESKTOP-AFTERWIPE' -Entra $E2)
+    $b = Invoke-Fn (Req 'Default string' $E2 -Hwid $U1)
+    Assert-Equal $a.name 'NB-ABCD-2612A' 'existing name'
+    Assert-Equal $b.name 'NB-ABCD-2612A' 'name after wipe'
+}
+
+Test-Case 'N5g' 'Placeholder hardware ID is ignored; a usable serial number keeps the serial key' {
+    $global:GraphDevices = @(
+        (New-Dev 'Defaultstring' 'DESKTOP-ONE' -Entra $E1),
+        (New-Dev 'SN-HW-1' 'DESKTOP-TWO' -Entra $E2))
+    $a = Invoke-Fn (Req 'Default string' $E1 -Hwid '03000200-0400-0500-0006-000700080009')
+    $b = Invoke-Fn (Req 'SN-HW-1' $E2 -Hwid $U1)
+    Assert-Equal $a.key "ENTRA|$E1" 'placeholder ignored'
+    Assert-Equal $b.key 'SERIAL|SN-HW-1' 'serial first'
 }
 
 Test-Case 'N6' 'Pair check: existing claim is not handed out for another serial number (M5)' {
